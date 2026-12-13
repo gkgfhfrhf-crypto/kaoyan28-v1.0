@@ -6,10 +6,11 @@ import { mountFsBgParticles } from "../core/effects.js";
 import { lsGet, lsSet } from "../core/storage.js";
 import { downloadText, esc, uid } from "../core/utils.js";
 import { archiveService, buildRuntimeCatalog, gradingService, llmAdapter, scoreService, settingsService, syncService } from "../core/services.js";
-import { parseRubric } from "../domain/grading/rubric.js";
+import { flattenRubricItems, parseRubric } from "../domain/grading/rubric.js";
 import { createManualOverride, GRADING_MODE, VERDICT } from "../domain/grading/types.js";
 import { DELETE_SCOPE } from "../domain/archive/manifest.js";
-import { loadBuiltinPracticeIndex } from "../core/data-loader.js";
+import { ensureVaultSealed, loadBuiltinPracticeIndex } from "../core/data-loader.js";
+import { resolvePaperRubric } from "../services/rubric-service.js";
 import { buildReportJson, buildReportMarkdown, buildReportTxt, buildZipBlob, openReportPrintPdf, sha256Bytes, STATUS_ZH, VERDICT_ZH, writeExternalDirAndVerify } from "../ui/suzhi-export.js";
 
 const DRAFT_KEY = "kaoyan28_suzhi_draft_v1";
@@ -53,7 +54,7 @@ function buildPaperRubric(paper, fallbackMax = 100) {
   if (!paper) return null;
   if (paper.paperId === "demo__integral_xex") return DEMO_INTEGRAL_RUBRIC;
   const max = Number(paper.totalScore) > 0 ? Number(paper.totalScore) : fallbackMax;
-  return parseRubric({
+  const parsed = parseRubric({
     rubricId: `rub_${paper.paperId}`,
     paperId: paper.paperId,
     version: "r1",
@@ -68,10 +69,21 @@ function buildPaperRubric(paper, fallbackMax = 100) {
         no: "1",
         type: "step",
         max,
-        steps: [{ stepId: "overall", label: "核心步骤与最终得分", type: "subjective", expected: "", max }]
+        steps: [{ stepId: "overall", label: "核心步骤与最终得分", type: "text", expected: "", max }]
       }]
     }]
   });
+  return { ...parsed, isPlaceholder: true };
+}
+
+export function buildMobileCameraUploadConfig({ channel = "student_answer", taskId = "" } = {}) {
+  return {
+    taskId,
+    channel,
+    primaryInput: { accept: "image/*", capture: "environment", multiple: true, label: "拍照上传（直唤相机）" },
+    fallbackInput: { accept: "image/*", multiple: true, label: "从相册选择（备选）" },
+    features: { preview: true, multiPageReorder: true, retakeSupported: true, qualityGatePrompt: true, preserveOriginalHash: true, maxPagesCap: null }
+  };
 }
 
 async function readImageFileMeta(file, pageNo) {
@@ -81,6 +93,13 @@ async function readImageFileMeta(file, pageNo) {
     fr.onerror = () => reject(fr.error || new Error("read_failed"));
     fr.readAsDataURL(file);
   });
+  let byteHash = "";
+  try {
+    if (file && typeof file.arrayBuffer === "function") {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      byteHash = await sha256Bytes(buf);
+    }
+  } catch { /* fallback */ }
   let width = 0, height = 0;
   try {
     const img = await new Promise((resolve, reject) => {
@@ -92,7 +111,7 @@ async function readImageFileMeta(file, pageNo) {
     width = img.naturalWidth || 0;
     height = img.naturalHeight || 0;
   } catch { /* fallback */ }
-  return { id: uid("img"), name: file.name, type: file.type || "image/jpeg", size: file.size, width, height, pageNo, rotation: 0, cropped: false, dataUrl };
+  return { id: uid("img"), name: file.name, type: file.type || "image/jpeg", size: file.size, width, height, pageNo, rotation: 0, cropped: false, dataUrl, byteHash, rawBytesPreserved: true };
 }
 
 function downloadBlob(filename, blob) {
@@ -104,7 +123,12 @@ function downloadBlob(filename, blob) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function openGradingCenterModal({ initialTab = "single", presetPaperId = "", practiceItems = [] } = {}) {
+export function openGradingCenterModal({
+  initialTab = "single", presetPaperId = "", practiceItems = [],
+  entry = "topbar", sub: initSub = null, maxScore: initMax = null,
+  formalExamKey = null, pageNo = null, itemNo = null,
+  presetTitle = "", presetImages = null, onScoreConfirmed = null
+} = {}) {
   let catalog = buildRuntimeCatalog(practiceItems);
   const resolveDisplayTitle = pid => {
     if (pid === "demo__integral_xex") return "演示样题 · 分部积分 ∫xeˣdx";
@@ -140,7 +164,7 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
   let activeSession = null;
   let lastRunResult = null;
   let scoreStale = false;
-  let uploadedFiles = [];
+  let uploadedFiles = Array.isArray(presetImages) ? [...presetImages] : [];
   let imageWarnings = [];
   let ocrOriginal = {};
   let ocrRevisions = [];
@@ -216,19 +240,56 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
     e.currentTarget.textContent = particlesOff ? "✨ 开启粒子" : "✨ 关闭粒子";
   });
 
+  let examRubricResolution = null;
+  let itemInputs = {};
+  const loadSelectedExamRubric = async () => {
+    const p = catalog.find(x => x.paperId === selectedPaperId);
+    if (!p) { examRubricResolution = null; return null; }
+    try { await ensureVaultSealed(); } catch { /* offline fallback */ }
+    const sealedMap = (typeof window !== "undefined" && window.__EXAM_VAULT_SEALED__) || {};
+    examRubricResolution = resolvePaperRubric({ paperId: p.paperId, paperMeta: p, sealedRaw: sealedMap[p.paperId] || null });
+    return examRubricResolution;
+  };
+
   const getCurrentRubric = () => {
     if (activeTab === "exam") {
-      const p = catalog.find(x => x.paperId === selectedPaperId);
-      return buildPaperRubric(p, 100);
+      return examRubricResolution?.rubric || null;
     }
     if (isDemoMode) return DEMO_INTEGRAL_RUBRIC;
-    return buildPaperRubric({ paperId: `single__${sub}`, displayTitle: `${SUBJECT_PRESETS[sub]?.label || "通用"} · 随题批阅`, totalScore: customMaxScore }, customMaxScore);
+    const itemType = sub === "math" ? "math" : "text";
+    return parseRubric({
+      rubricId: `rub_single_${sub}`,
+      paperId: `single__${sub}`,
+      version: "r1",
+      totalScore: customMaxScore,
+      source: "manual",
+      status: referenceText.trim() ? "validated" : "needs_review",
+      sections: [{
+        sectionId: "sec_single",
+        title: presetTitle || `${SUBJECT_PRESETS[sub]?.label || "通用"} · 随题批阅`,
+        items: [{
+          itemId: "q_single",
+          no: "1",
+          type: itemType,
+          max: customMaxScore,
+          expected: referenceText.trim() || null,
+          requireConstant: false
+        }]
+      }]
+    });
   };
 
   function syncStepInputs() {
     body.querySelectorAll("[data-step-input]").forEach(el => {
       stepInputs[el.dataset.stepInput] = el.value;
     });
+  }
+
+  function syncTextInputs() {
+    const q = body.querySelector("#szQText");
+    const r = body.querySelector("#szRefText");
+    if (q) questionText = q.value;
+    if (r) referenceText = r.value;
   }
 
   function saveDraft() {
@@ -249,8 +310,12 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
     const aiCfg = settingsService.getAI();
     const hasAi = Boolean(aiCfg.apiUrl && aiCfg.apiKey);
     const isExam = activeTab === "exam";
+    if (isExam && (!examRubricResolution || examRubricResolution.rubric?.paperId !== selectedPaperId)) {
+      await loadSelectedExamRubric();
+    }
     const rubric = getCurrentRubric();
-    const item = rubric?.sections?.[0]?.items?.[0];
+    const allItems = rubric ? rubric.sections.flatMap(s => s.items || []) : [];
+    const item = allItems[0];
     const steps = item?.steps || [];
     const resolvedSteps = lastRunResult?.scored?.resolved?.items?.[0]?.steps || [];
     const unresolved = lastRunResult?.scored?.unresolved || [];
@@ -341,9 +406,31 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
           ` : ""}
         </div>
 
-        ${scoreStale ? `<div class="badge warn">⚠️ 识别校对已修改作答证据，旧评分已失效，请重新运行评分！</div>` : ""}
+        ${isExam && examRubricResolution ? `
+          <div class="badge ${examRubricResolution.ok ? "ok" : "warn"}" id="szRubricStatus">
+            ${examRubricResolution.ok
+              ? `✅ 已加载真实逐题细则（共 ${allItems.length} 题 · 总分 ${rubric.totalScore} 分 · 来源：参考解析，答案已门禁隐藏）`
+              : `⛔ ${esc(examRubricResolution.reason || "缺少真实逐题评分细则，禁止自动确认正式成绩")}`}
+          </div>
+        ` : ""}
+        ${scoreStale ? `<div class="badge warn">⚠️ 识别校对或细则已修改，旧评分已失效，请重新运行评分！</div>` : ""}
 
-        ${steps.map(st => {
+        ${isExam && allItems.length > 1 ? `
+          <div style="max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px">
+            ${allItems.slice(0, 30).map(it => {
+              const ri = !scoreStale ? (lastRunResult?.scored?.resolved?.items || []).find(x => x.itemId === it.itemId) : null;
+              const hasSteps = Array.isArray(it.steps) && it.steps.length > 0;
+              return `
+                <div class="suzhi-step-row">
+                  <span style="font-size:12px;font-weight:700">第 ${esc(it.no)} 题（${it.type === "objective" ? "客观" : "解答"} · ${it.max}分）</span>
+                  <input class="input" data-item-input="${esc(it.itemId)}" placeholder="${it.type === "objective" ? "输入选项如 A/B/C/D…" : "输入作答结论…"}" value="${esc(itemInputs[it.itemId] ?? "")}" />
+                  <span class="badge ${ri ? (ri.verdict === "met" ? "ok" : ri.verdict === "uncertain" ? "warn" : "") : ""}">${ri ? `${VERDICT_ZH[ri.verdict] || ri.verdict} (${ri.score ?? "?"}/${it.max})` : "待评分"}</span>
+                  ${it.type !== "objective" && !hasSteps ? `<button type="button" class="btn sm" data-item-manual="${esc(it.itemId)}" data-item-max="${it.max}">人工裁决</button>` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : steps.length ? steps.map(st => {
           const rs = !scoreStale ? resolvedSteps.find(x => x.stepId === st.stepId) : null;
           return `
             <div class="suzhi-step-row">
@@ -353,12 +440,24 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
               <button type="button" class="btn sm" data-step-manual="${esc(st.stepId)}" data-step-max="${st.max}">人工裁决</button>
             </div>
           `;
-        }).join("")}
+        }).join("") : (item ? (() => {
+          const ri = !scoreStale ? (lastRunResult?.scored?.resolved?.items || []).find(x => x.itemId === item.itemId) : null;
+          const typeLabel = item.type === "math" ? "数学" : item.type === "text" ? "文本" : item.type === "numeric" ? "数值" : "解答";
+          return `
+            <div class="suzhi-step-row">
+              <span style="font-size:12px;font-weight:700">第 ${esc(item.no)} 题（${typeLabel} · ${item.max}分）</span>
+              <input class="input" data-item-input="${esc(item.itemId)}" placeholder="输入作答内容…" value="${esc(itemInputs[item.itemId] ?? "")}" />
+              <span class="badge ${ri ? (ri.verdict === "met" ? "ok" : ri.verdict === "uncertain" ? "warn" : "") : ""}">${ri ? `${VERDICT_ZH[ri.verdict] || ri.verdict} (${ri.score ?? "?"}/${item.max})` : "待评分"}</span>
+              <button type="button" class="btn sm" data-item-manual="${esc(item.itemId)}" data-item-max="${item.max}">人工裁决</button>
+            </div>
+          `;
+        })() : "")}
 
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:4px">
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn pri" id="btnGcRun">⚡ 运行逐步评分</button>
-            <button type="button" class="btn ok" id="btnGcFinalize" ${!activeSession || scoreStale ? "disabled" : ""}>✅ 确认成绩</button>
+            <button type="button" class="btn pri" id="btnGcRun" ${isExam && !examRubricResolution?.canAutoGrade ? "disabled" : ""}>⚡ 运行逐步评分</button>
+            <button type="button" class="btn" id="btnGcAiStructured" ${isExam && !examRubricResolution?.canAutoGrade ? "disabled" : ""}>🤖 AI结构化辅助</button>
+            <button type="button" class="btn ok" id="btnGcFinalize" ${!activeSession || scoreStale || (isExam && !examRubricResolution?.canConfirm) ? "disabled" : ""}>✅ 确认成绩</button>
           </div>
           <div id="gcScoreSummary" class="badge tabular" style="font-size:13px">
             ${lastRunResult && !scoreStale ? (unresolved.length ? `待核对 ${unresolved.length} 项 · 区间 ${range[0]}–${range[1]}/${maxTotal}` : `拟定总分：${total} / ${maxTotal}`) : "尚未运行评分"}
@@ -368,7 +467,7 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
       </section>
     `;
 
-    body.querySelector("#szExamSel")?.addEventListener("change", e => { selectedPaperId = e.target.value; activeSession = null; lastRunResult = null; scoreStale = false; renderGradingTab(); });
+    body.querySelector("#szExamSel")?.addEventListener("change", async e => { selectedPaperId = e.target.value; activeSession = null; lastRunResult = null; examRubricResolution = null; itemInputs = {}; scoreStale = false; await loadSelectedExamRubric(); renderGradingTab(); });
     body.querySelector("#szSubSel")?.addEventListener("change", e => { sub = e.target.value; saveDraft(); renderGradingTab(); });
     body.querySelector("#szDemoChk")?.addEventListener("change", e => { isDemoMode = e.target.checked; activeSession = null; lastRunResult = null; scoreStale = false; renderGradingTab(); });
     body.querySelector("#szModeSel")?.addEventListener("change", e => { mode = e.target.value; });
@@ -390,7 +489,10 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
       syncStepInputs();
       const rawFiles = Array.from(e.target.files || []);
       const files = await Promise.all(rawFiles.map((f, i) => readImageFileMeta(f, uploadedFiles.length + i + 1)));
-      if (!activeSession) activeSession = await gradingService.createSession({ paperId: rubric.paperId, entry: "topbar", mode });
+      if (!activeSession) activeSession = await gradingService.createSession({
+        paperId: rubric.paperId, entry, mode, sub: initSub || sub, maxScore: initMax || rubric.totalScore,
+        formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null, pageNo, itemNo
+      });
       const res = await gradingService.addImages(activeSession.sessionId, files);
       uploadedFiles = [...uploadedFiles, ...files];
       imageWarnings = res.warnings;
@@ -401,23 +503,61 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
     body.querySelectorAll("[data-img-del]").forEach(b => b.addEventListener("click", () => { uploadedFiles.splice(Number(b.dataset.imgDel), 1); renderGradingTab(); }));
 
     body.querySelector("#btnGcRun")?.addEventListener("click", async () => {
+      syncTextInputs();
       syncStepInputs();
+      body.querySelectorAll("[data-item-input]").forEach(el => { itemInputs[el.dataset.itemInput] = el.value; });
+      if (activeTab === "exam" && !examRubricResolution?.canAutoGrade) {
+        return showToast("当前试卷不支持自动评分，请先补充细则或使用线下人工录分");
+      }
       const curRubric = getCurrentRubric();
-      const curItem = curRubric.sections[0].items[0];
-      const stepPayload = {};
-      for (const st of curItem.steps) {
-        const val = String(stepInputs[st.stepId] ?? "").trim();
-        if (val === "__UNANSWERED__") stepPayload[st.stepId] = { status: "unanswered" };
-        else if (val) stepPayload[st.stepId] = val;
-        if (!(st.stepId in ocrOriginal)) ocrOriginal[st.stepId] = val;
+      if (!curRubric) return showToast("当前试卷缺少真实逐题评分细则，请先补充细则或使用线下人工录分");
+      const curItems = curRubric.sections.flatMap(s => s.items || []);
+      const submissions = {};
+      if (curItems.length === 1 && curItems[0].steps?.length) {
+        const curItem = curItems[0];
+        const stepPayload = {};
+        for (const st of curItem.steps) {
+          const val = String(stepInputs[st.stepId] ?? "").trim();
+          if (val === "__UNANSWERED__") stepPayload[st.stepId] = { status: "unanswered" };
+          else if (val) stepPayload[st.stepId] = val;
+          if (!(st.stepId in ocrOriginal)) ocrOriginal[st.stepId] = val;
+        }
+        submissions[curItem.itemId] = { steps: stepPayload, imageCount: uploadedFiles.length };
+      } else {
+        for (const it of curItems) {
+          const val = String(itemInputs[it.itemId] ?? "").trim();
+          if (val === "__UNANSWERED__") submissions[it.itemId] = { status: "unanswered" };
+          else if (val) submissions[it.itemId] = { answer: val };
+        }
       }
       if (!activeSession || activeSession.paperId !== curRubric.paperId) {
-        activeSession = await gradingService.createSession({ paperId: curRubric.paperId, entry: "topbar", mode });
+        activeSession = await gradingService.createSession({
+          paperId: curRubric.paperId, entry, mode, sub: initSub || sub, maxScore: initMax || curRubric.totalScore,
+          formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null, pageNo, itemNo
+        });
       }
-      lastRunResult = await gradingService.runAuto(activeSession.sessionId, {
-        rubric: curRubric,
-        submissions: { [curItem.itemId]: { steps: stepPayload, imageCount: uploadedFiles.length } }
+      lastRunResult = await gradingService.runAuto(activeSession.sessionId, { rubric: curRubric, submissions });
+      scoreStale = false;
+      renderGradingTab();
+    });
+
+    body.querySelector("#btnGcAiStructured")?.addEventListener("click", async () => {
+      if (activeTab === "exam" && !examRubricResolution?.canAutoGrade) return showToast("当前试卷不支持自动评分");
+      const curRubric = getCurrentRubric();
+      if (!curRubric) return showToast("缺少有效评分细则");
+      const cfg = settingsService.getAI();
+      if (!cfg?.apiUrl || !cfg?.apiKey) return showToast("未配置 AI 接口，请使用确定性评分或人工复核");
+      if (!activeSession || activeSession.paperId !== curRubric.paperId) {
+        activeSession = await gradingService.createSession({
+          paperId: curRubric.paperId, entry, mode, sub: initSub || sub, maxScore: initMax || curRubric.totalScore,
+          formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null, pageNo, itemNo
+        });
+      }
+      const res = await gradingService.runAiStructured(activeSession.sessionId, {
+        rubric: curRubric, llmClient: llmAdapter, cfg, ocrEvidence: { ...stepInputs, ...itemInputs }
       });
+      if (!res.ok) return showToast(`AI 结构化响应被拒绝：${(res.errors || [res.reason || res.error]).join("; ")}`);
+      lastRunResult = res;
       scoreStale = false;
       renderGradingTab();
     });
@@ -425,9 +565,13 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
     body.querySelectorAll("[data-step-manual]").forEach(btn => btn.addEventListener("click", async () => {
       syncStepInputs();
       if (!activeSession) return showToast("请先运行一次评分");
+      if (activeTab === "exam" && !examRubricResolution?.canAutoGrade) {
+        return showToast("当前试卷不支持自动评分，请先补充细则或使用线下人工录分");
+      }
       const curRubric = getCurrentRubric();
-      const curItem = curRubric.sections[0].items[0];
       const stepId = btn.dataset.stepManual;
+      const curItem = flattenRubricItems(curRubric).find(it => (it.steps || []).some(st => st.stepId === stepId));
+      if (!curItem) return showToast("未找到对应步骤所属题目");
       const max = Number(btn.dataset.stepMax);
       const raw = prompt(`人工裁决步骤「${stepId}」得分（0–${max}）：`, String(max));
       if (raw == null || raw.trim() === "") return;
@@ -435,14 +579,44 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
       if (!Number.isFinite(sc) || sc < 0 || sc > max) return showToast(`请输入 0–${max} 的数字`);
       const ovr = createManualOverride({ itemId: curItem.itemId, stepId, score: sc, verdict: sc >= max ? VERDICT.MET : sc > 0 ? VERDICT.PARTIAL : VERDICT.NOT_MET });
       const res = await gradingService.applyManual(activeSession.sessionId, ovr, curRubric);
+      if (res.ok === false) return showToast(`人工裁决未生效：${(res.errors || [res.code]).join("; ")}`);
       manualOverridesLog.push({ ...ovr, at: new Date().toISOString() });
       lastRunResult = { ...lastRunResult, scored: res.scored };
       scoreStale = false;
       renderGradingTab();
     }));
 
+    body.querySelectorAll("[data-item-manual]").forEach(btn => btn.addEventListener("click", async () => {
+      syncStepInputs();
+      body.querySelectorAll("[data-item-input]").forEach(el => { itemInputs[el.dataset.itemInput] = el.value; });
+      if (!activeSession) return showToast("请先运行一次评分");
+      if (activeTab === "exam" && !examRubricResolution?.canAutoGrade) {
+        return showToast("当前试卷不支持自动评分，请先补充细则或使用线下人工录分");
+      }
+      const curRubric = getCurrentRubric();
+      const curItem = flattenRubricItems(curRubric).find(it => it.itemId === btn.dataset.itemManual);
+      if (!curItem) return showToast("未找到对应题目");
+      const max = Number(btn.dataset.itemMax ?? curItem.max);
+      const raw = prompt(`人工裁决第 ${curItem.no} 题得分（0–${max}）：`, String(max));
+      if (raw == null || raw.trim() === "") return;
+      const sc = Number(raw);
+      if (!Number.isFinite(sc) || sc < 0 || sc > max) return showToast(`请输入 0–${max} 的数字`);
+      const verdict = sc >= max ? VERDICT.MET : sc > 0 ? VERDICT.PARTIAL : VERDICT.NOT_MET;
+      const res = await gradingService.applyItemManual(activeSession.sessionId, {
+        itemId: curItem.itemId, score: sc, verdict, reason: "题目级人工裁决"
+      }, curRubric);
+      if (res.ok === false) return showToast(`人工裁决未生效：${(res.errors || [res.code]).join("; ")}`);
+      manualOverridesLog.push({ itemId: curItem.itemId, stepId: null, score: sc, verdict, at: new Date().toISOString() });
+      lastRunResult = { ...(lastRunResult || {}), scored: res.scored };
+      scoreStale = false;
+      renderGradingTab();
+    }));
+
     body.querySelector("#btnGcFinalize")?.addEventListener("click", async () => {
       if (!activeSession || scoreStale) return;
+      if (activeTab === "exam" && !examRubricResolution?.canAutoGrade) {
+        return showToast("当前试卷不支持自动评分，请先补充细则或使用线下人工录分");
+      }
       const curRubric = getCurrentRubric();
       const isDemo = curRubric.paperId === "demo__integral_xex";
       const msg = body.querySelector("#gcMsg");
@@ -455,12 +629,30 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
         if (msg) msg.textContent = `✅ 演示样题已核验完成：${lastRunResult.scored.resolved.total} / ${curRubric.totalScore} 分（隔离演示，不计入正式学习统计）`;
         return;
       }
+      if (activeTab === "exam" && !examRubricResolution?.canConfirm) {
+        if (msg) msg.textContent = "⛔ 当前细则未经验证（含未拆分步骤主观题或未解析 PDF），禁止直接确认正式自动成绩。";
+        return showToast("细则未经验证，已阻止直接确认");
+      }
       const fin = await gradingService.finalize(activeSession.sessionId, {
         rubric: curRubric,
-        sub,
-        title: curRubric.sections[0].title
+        sub: initSub || sub,
+        title: presetTitle || curRubric.sections[0].title,
+        formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null,
+        onProject: onScoreConfirmed
       });
       if (!fin.ok) {
+        if (fin.code === "PLACEHOLDER_RUBRIC_BLOCKED") {
+          if (msg) msg.textContent = "⛔ 缺少真实逐题评分细则，禁止自动确认正式成绩（请等待 A2 细则或使用线下人工录分）。";
+          return showToast("缺少真实细则，已阻止自动确认正式成绩");
+        }
+        if (fin.code === "CONFIRMED_SCORE_CONFLICT") {
+          if (msg) msg.textContent = "⛔ 该会话已存在不同分数的确认成绩，已生成冲突记录，禁止静默覆盖。";
+          return showToast("已确认成绩不可静默覆盖");
+        }
+        if (fin.code === "STALE_RUN_RUBRIC_VERSION") {
+          if (msg) msg.textContent = `⛔ ${fin.reason || "评分细则版本已变化，请重新运行评分后再确认。"}`;
+          return showToast("细则版本已变化，请先重新阅卷");
+        }
         if (msg) msg.textContent = `⛔ 无法确认：仍有 ${fin.unresolved.length} 项待核对，请先人工裁决。`;
         return showToast("存在待核对项，已阻止确认正式成绩");
       }
@@ -492,6 +684,7 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
               </div>
             `).join("")}
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+              <button type="button" class="btn sm" id="btnRunOcr">🔍 视觉识别原图</button>
               <button type="button" class="btn pri sm" id="btnOcrApply">💾 保存校对并使旧评分失效</button>
             </div>
             <div id="ocrMsg" class="card-sub">修订记录：${ocrRevisions.length} 条</div>
@@ -499,18 +692,35 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
         </div>
       </section>
     `;
-    body.querySelector("#btnOcrApply")?.addEventListener("click", () => {
+    body.querySelector("#btnRunOcr")?.addEventListener("click", async () => {
+      const msg = body.querySelector("#ocrMsg");
+      if (!uploadedFiles.length) { if (msg) msg.textContent = "⛔ 请先导入答卷原图。"; return; }
+      const curRubric = getCurrentRubric();
+      if (!activeSession) {
+        activeSession = await gradingService.createSession({
+          paperId: curRubric?.paperId || selectedPaperId || `single__${sub}`, entry, mode, sub: initSub || sub,
+          formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null, pageNo, itemNo
+        });
+      }
+      const res = await gradingService.runOcr(activeSession.sessionId, { images: uploadedFiles, llmClient: llmAdapter, cfg: settingsService.getAI() });
+      if (!res.ok) { if (msg) msg.textContent = `⛔ ${res.reason || res.error || "识别失败"}（可直接在右侧人工录入）`; return; }
+      Object.assign(stepInputs, res.ocr.revisedItems || {});
+      if (msg) msg.textContent = res.status === "uncertain" ? "⚠️ 识别完成，含不确定符号/图形区域，请人工校对。" : "✅ 视觉识别完成，请核对后评分。";
+      renderOcrTab();
+    });
+    body.querySelector("#btnOcrApply")?.addEventListener("click", async () => {
       let changed = 0;
-      body.querySelectorAll("[data-ocr-edit]").forEach(el => {
+      for (const el of body.querySelectorAll("[data-ocr-edit]")) {
         const sid = el.dataset.ocrEdit;
         const next = el.value.trim();
         const prev = String(stepInputs[sid] ?? "").trim();
         if (next !== prev) {
           ocrRevisions.push({ stepId: sid, before: prev, after: next, at: new Date().toISOString() });
           stepInputs[sid] = next;
+          if (activeSession) await gradingService.saveOcrRevision(activeSession.sessionId, { targetKey: sid, before: prev, after: next });
           changed++;
         }
-      });
+      }
       if (changed > 0) {
         scoreStale = true;
         body.querySelector("#ocrMsg").textContent = `✅ 已记录 ${changed} 处识别校对修订，旧评分已标记失效，请返回重新评分。`;
@@ -522,11 +732,13 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
   }
 
   async function renderHistoryTab() {
-    const [sessions, scores, archives] = await Promise.all([
+    const [sessions, scores, archives, syncMeta] = await Promise.all([
       gradingService.listSessions(),
       scoreService.list(),
-      archiveService.list({ includeTrashed: false })
+      archiveService.list({ includeTrashed: false }),
+      syncService.getSyncMeta().catch(() => ({ status: "unconfigured" }))
     ]);
+    const syncStatusMap = { unconfigured: "云同步未配置", pending: "待同步", synced: "云同步成功", failed: "云同步失败", conflict: "存在同步冲突" };
     const formalSessions = sessions.filter(s => s.paperId !== "demo__integral_xex");
     const activeSes = sessions.find(x => x.sessionId === selectedReportSessionId) || sessions[0] || null;
     const activeSc = activeSes ? scores.find(x => x.sessionId === activeSes.sessionId) : null;
@@ -541,7 +753,7 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
       createdAt: activeSc?.createdAt || activeSes.createdAt,
       steps: (lastRunResult?.scored?.resolved?.items?.[0]?.steps || []).map(st => ({ ...st, evidence: stepInputs[st.stepId] || "" })),
       analysis: { rootCause: "符号/计算末步疏忽或步骤缺失", referenceSolution: "见固定评分细则标准推导", advice: "先复核关键定义域与常数项，再二次代入验算。" },
-      ocrRevisions,
+      ocrRevisions: activeSes.ocr?.revisions?.length ? activeSes.ocr.revisions : ocrRevisions,
       manualOverrides: manualOverridesLog,
       images: uploadedFiles
     } : null;
@@ -550,7 +762,10 @@ export function openGradingCenterModal({ initialTab = "single", presetPaperId = 
       <section class="suzhi-panel" style="display:flex;flex-direction:column;gap:10px">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           <strong>阅卷档案（正式会话 ${formalSessions.length} · 正式成绩 ${scores.length} · 外部归档 ${archives.length}）</strong>
-          <button type="button" class="btn sm pri" id="btnGcExportSync">☁️ 导出脱敏同步包 (kaoyan28_grading.json)</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="badge" id="szSyncBadge">${esc(syncStatusMap[syncMeta?.status] || "云同步未配置")} · 原始证据仅保存在本地</span>
+            <button type="button" class="btn sm pri" id="btnGcExportSync">☁️ 导出脱敏同步包 (kaoyan28_grading.json)</button>
+          </div>
         </div>
         <div class="task-list" style="max-height:220px;overflow-y:auto">
           ${sessions.length ? sessions.map(s => {

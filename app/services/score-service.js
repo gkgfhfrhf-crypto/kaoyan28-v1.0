@@ -5,8 +5,37 @@ export function createScoreService({ repo }) {
   if (!repo) throw new Error("score-service requires a repo");
 
   return {
-    async record(entry) {
+    async record(entry, opts = {}) {
       const rec = createScoreRecord(entry);
+      const existing = await repo.get("scores", rec.scoreId);
+      if (existing && existing.confirmed) {
+        const same = existing.score === rec.score && existing.maxScore === rec.maxScore
+          && existing.type === rec.type && (existing.examKey || null) === (rec.examKey || null);
+        if (same) return { ...existing, idempotent: true };
+        if (!opts.allowRevision) {
+          const conflictRec = {
+            conflictId: `cnf_${rec.scoreId}_${Date.now().toString(36)}`,
+            scoreId: rec.scoreId,
+            paperId: rec.paperId,
+            existingScore: existing.score,
+            incomingScore: rec.score,
+            existingRevision: existing.revision || 1,
+            createdAt: new Date().toISOString(),
+            status: "pending"
+          };
+          try { await repo.put("conflicts", conflictRec); } catch { /* repo without conflicts store */ }
+          return { ok: false, conflict: true, conflictRecord: conflictRec, existing, incoming: rec };
+        }
+        const revised = createScoreRecord({
+          ...existing,
+          ...rec,
+          scoreId: existing.scoreId,
+          revision: (Number(existing.revision) || 1) + 1,
+          updatedAt: new Date().toISOString()
+        });
+        await repo.put("scores", revised);
+        return revised;
+      }
       await repo.put("scores", rec);
       return rec;
     },
