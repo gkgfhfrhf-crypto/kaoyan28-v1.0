@@ -12,6 +12,8 @@ import { DELETE_SCOPE } from "../domain/archive/manifest.js";
 import { ensureVaultSealed, loadBuiltinPracticeIndex } from "../core/data-loader.js";
 import { resolvePaperRubric } from "../services/rubric-service.js";
 import { buildReportJson, buildReportMarkdown, buildReportTxt, buildZipBlob, openReportPrintPdf, sha256Bytes, STATUS_ZH, VERDICT_ZH, writeExternalDirAndVerify } from "../ui/suzhi-export.js";
+import { openCloudSyncSettingsModal } from "../ui/suzhi-cloud-sync-ui.js";
+import { loadCloudSyncConfig, uploadOriginalImageToCloud } from "../services/suzhi-cloud-sync.js";
 
 const DRAFT_KEY = "kaoyan28_suzhi_draft_v1";
 const MISTAKES_KEY = "kaoyan28_mistakes_v1";
@@ -193,6 +195,7 @@ export function openGradingCenterModal({
           <div class="suzhi-brand-sub">溯其所失，知其所以</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn sm" id="btnSzCloudSync">☁️ 云同步设置</button>
           <button type="button" class="btn sm" id="btnSzPaper">📄 浅色纸张</button>
           <button type="button" class="btn sm" id="btnSzParticles">${particlesOff ? "✨ 开启粒子" : "✨ 关闭粒子"}</button>
           <button type="button" class="btn sm" id="btnSzClose">退出溯知</button>
@@ -227,6 +230,7 @@ export function openGradingCenterModal({
   document.addEventListener("keydown", onEsc);
 
   ov.querySelector("#btnSzClose").addEventListener("click", closeOverlay);
+  ov.querySelector("#btnSzCloudSync")?.addEventListener("click", () => openCloudSyncSettingsModal({ onStatus: () => showToast("云同步配置已保存") }));
   ov.querySelector("#btnSzPaper").addEventListener("click", e => {
     isPaper = !isPaper;
     ov.classList.toggle("is-paper", isPaper);
@@ -371,7 +375,8 @@ export function openGradingCenterModal({
         ` : ""}
 
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <label class="btn sm">🖼️ 导入答卷图片（多图/质量检测）<input id="szImgInput" type="file" accept="image/*" multiple class="hidden" /></label>
+          <label class="btn sm primary">📷 拍照上传（直唤相机）<input id="szCamInput" type="file" accept="image/*" capture="environment" multiple class="hidden" /></label>
+          <label class="btn sm">🖼️ 导入答卷图片（相册/多图）<input id="szImgInput" type="file" accept="image/*" multiple class="hidden" /></label>
           <button type="button" class="btn sm" id="btnSzSaveDraft">💾 保存草稿</button>
           <span class="card-sub" id="szImgStatus">已导入 ${uploadedFiles.length} 张原图${imageWarnings.length ? ` · 质量提醒：${esc(imageWarnings[0].message)}` : ""}</span>
         </div>
@@ -485,10 +490,12 @@ export function openGradingCenterModal({
     body.querySelector("#btnSzPresetMissing")?.addEventListener("click", () => { syncStepInputs(); stepInputs.final = ""; scoreStale = false; renderGradingTab(); });
     body.querySelector("#btnSzPresetUnans")?.addEventListener("click", () => { syncStepInputs(); stepInputs.final = "__UNANSWERED__"; scoreStale = false; renderGradingTab(); });
 
-    body.querySelector("#szImgInput")?.addEventListener("change", async e => {
+    const handleImageFilesSelected = async e => {
       syncStepInputs();
       const rawFiles = Array.from(e.target.files || []);
-      const files = await Promise.all(rawFiles.map((f, i) => readImageFileMeta(f, uploadedFiles.length + i + 1)));
+      if (!rawFiles.length) return;
+      const startLen = uploadedFiles.length;
+      const files = await Promise.all(rawFiles.map((f, i) => readImageFileMeta(f, startLen + i + 1)));
       if (!activeSession) activeSession = await gradingService.createSession({
         paperId: rubric.paperId, entry, mode, sub: initSub || sub, maxScore: initMax || rubric.totalScore,
         formalExamKey: activeTab === "exam" ? (formalExamKey || selectedPaperId) : null, pageNo, itemNo
@@ -496,8 +503,29 @@ export function openGradingCenterModal({
       const res = await gradingService.addImages(activeSession.sessionId, files);
       uploadedFiles = [...uploadedFiles, ...files];
       imageWarnings = res.warnings;
+      // If user configured a cloud sync token on this device, auto-upload original image(s) in background
+      const cloudCfg = loadCloudSyncConfig();
+      if (cloudCfg.token) {
+        let syncedCount = 0;
+        for (let i = 0; i < rawFiles.length; i++) {
+          const up = await uploadOriginalImageToCloud({
+            channel: "student_answer",
+            subject: String(initSub || sub || "general"),
+            sessionId: activeSession.sessionId,
+            pageId: `p${startLen + i + 1}`,
+            rev: 1,
+            expectedSha256: files[i]?.byteHash || "",
+            file: rawFiles[i],
+            filename: rawFiles[i].name || `page_${startLen + i + 1}.jpg`
+          }).catch(() => ({ ok: false }));
+          if (up?.ok) syncedCount++;
+        }
+        if (syncedCount > 0) showToast(`已自动同步 ${syncedCount} 张原图至云服务器`);
+      }
       renderGradingTab();
-    });
+    };
+    body.querySelector("#szImgInput")?.addEventListener("change", handleImageFilesSelected);
+    body.querySelector("#szCamInput")?.addEventListener("change", handleImageFilesSelected);
     body.querySelectorAll("[data-img-rot]").forEach(b => b.addEventListener("click", () => { const i = Number(b.dataset.imgRot); uploadedFiles[i].rotation = ((uploadedFiles[i].rotation || 0) + 90) % 360; renderGradingTab(); }));
     body.querySelectorAll("[data-img-up]").forEach(b => b.addEventListener("click", () => { const i = Number(b.dataset.imgUp); if (i > 0) { [uploadedFiles[i - 1], uploadedFiles[i]] = [uploadedFiles[i], uploadedFiles[i - 1]]; renderGradingTab(); } }));
     body.querySelectorAll("[data-img-del]").forEach(b => b.addEventListener("click", () => { uploadedFiles.splice(Number(b.dataset.imgDel), 1); renderGradingTab(); }));

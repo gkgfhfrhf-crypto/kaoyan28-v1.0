@@ -17,6 +17,12 @@ import {
   a10RemoveFromStatsRepo,
   a10RestoreBackupIsolatedRepo
 } from "../domain/grading/s01-core-guards.js";
+import {
+  checkCloudHealth,
+  uploadOriginalImageToCloud,
+  pullCloudManifest,
+  callMath2SympyCheck
+} from "./suzhi-cloud-sync.js";
 
 let seq = 0;
 const nextId = p => `${p}_${Date.now().toString(36)}_${++seq}`;
@@ -98,6 +104,22 @@ export function createGradingService({ repo, scoreService = null, imageRepo = nu
 
     async a10RestoreBackupIsolated(backupPayload) {
       return a10RestoreBackupIsolatedRepo(repo, backupPayload);
+    },
+
+    async checkSuzhiCloudHealth(opts) {
+      return checkCloudHealth(opts);
+    },
+
+    async syncImageToSuzhiCloud(opts) {
+      return uploadOriginalImageToCloud(opts);
+    },
+
+    async pullSuzhiCloudManifest(opts) {
+      return pullCloudManifest(opts);
+    },
+
+    async checkMath2SympyReadonly(opts) {
+      return callMath2SympyCheck(opts);
     },
 
     async runAuto(sessionId, { rubric, submissions = {}, cacheKey = null } = {}) {
